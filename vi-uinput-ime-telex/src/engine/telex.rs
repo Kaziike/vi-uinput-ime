@@ -9,6 +9,17 @@ use std::collections::VecDeque;
 /// Maximum number of word/separator entries retained in the history ring buffer.
 pub const MAX_HISTORY_ENTRIES: usize = 15;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransformResult {
+    /// Applied a Telex tone, vowel shape, or `đ` transformation.
+    Applied,
+    /// Undid an existing Telex modifier; carries the original `(letter_index, typed_char)`
+    /// where that modifier was first applied so undo restores a single literal key in place.
+    Undone(Option<(usize, char)>),
+    /// Key did not match any Telex rule; append as a plain letter.
+    NotApplicable,
+}
+
 /// Complete internal state of a single Vietnamese syllable/word (case, vowel shapes, tones, rendered text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyllableState {
@@ -18,10 +29,13 @@ pub struct SyllableState {
     raw_keys: Vec<char>,
     rendered: String,
     disabled_for_word: bool,
-    /// True immediately after a Telex tone double-tap undo (`ff`/`rr`/`ss`/`xx`/`jj`),
-    /// so continuing to type (e.g. `buffer`, `error`, `array`, `coffee`, `password`)
-    /// restores both doubled consonants cleanly without breaking standalone undo (`buf `, `suaww`).
-    tone_undone: bool,
+    /// Original `(letter_index, typed_char)` where the active tone, vowel shape, or `đ` bar was
+    /// applied so pressing the same key again to undo restores a single literal key at its
+    /// original position (`t-e-s-t`+`s` -> `test`, `t-e-s-s-t` -> `test`, `b-o-o-t`+`o` -> `boot`)
+    /// without duplicating the modifier (`tesst`).
+    tone_pos: Option<(usize, char)>,
+    shape_pos: Option<(usize, char)>,
+    d_bar_pos: Option<(usize, char)>,
 }
 
 impl SyllableState {
@@ -31,7 +45,9 @@ impl SyllableState {
             raw_keys: Vec::with_capacity(24),
             rendered: String::with_capacity(32),
             disabled_for_word: false,
-            tone_undone: false,
+            tone_pos: None,
+            shape_pos: None,
+            d_bar_pos: None,
         }
     }
 
@@ -56,7 +72,9 @@ impl SyllableState {
     pub fn restore_to_raw(&mut self) -> Option<Vec<OutputItem>> {
         let raw_str = self.raw_string();
         self.disabled_for_word = true;
-        self.tone_undone = false;
+        self.tone_pos = None;
+        self.shape_pos = None;
+        self.d_bar_pos = None;
         if self.rendered == raw_str {
             return None;
         }
@@ -163,54 +181,63 @@ impl SyllableState {
         }
     }
 
-    fn apply_tone(&mut self, tone: Tone, tone_style: ToneStyle) -> bool {
+    fn apply_tone(&mut self, tone: Tone, key_char: char, tone_style: ToneStyle) -> TransformResult {
         let Some(target) = self.pick_tone_target(tone_style) else {
-            return false;
+            return TransformResult::NotApplicable;
         };
         let existing = self.current_tone();
         if existing == tone {
             self.clear_all_tones();
             self.disabled_for_word = true;
-            self.tone_undone = true;
-            return false;
+            return TransformResult::Undone(self.tone_pos.take());
         }
         self.clear_all_tones();
         self.letters[target].tone = tone;
-        true
+        self.tone_pos = Some((self.letters.len(), key_char));
+        TransformResult::Applied
     }
 
-    fn remove_tone(&mut self) -> bool {
+    fn remove_tone(&mut self) -> TransformResult {
         if self.current_tone() == Tone::None {
-            return false;
+            return TransformResult::NotApplicable;
         }
         self.clear_all_tones();
-        true
+        self.tone_pos = None;
+        TransformResult::Applied
     }
 
-    fn apply_d_bar(&mut self) -> bool {
+    fn apply_d_bar(&mut self, key_char: char) -> TransformResult {
+        let len = self.letters.len();
         for l in self.letters.iter_mut().rev() {
             if l.base == 'd' {
                 if l.d_bar {
                     l.d_bar = false;
                     self.disabled_for_word = true;
-                    return false;
+                    return TransformResult::Undone(self.d_bar_pos.take());
                 }
                 l.d_bar = true;
-                return true;
+                self.d_bar_pos = Some((len, key_char));
+                return TransformResult::Applied;
             }
         }
-        false
+        TransformResult::NotApplicable
     }
 
     /// Applies circumflex (`â`, `ê`, `ô`), allowing overwrite from `ă`/`ơ` (e.g. `Năng`+`a` -> `Nâng`).
-    fn apply_circumflex(&mut self, target_base: char, tone_style: ToneStyle) -> bool {
-        for i in (0..self.letters.len()).rev() {
+    fn apply_circumflex(
+        &mut self,
+        target_base: char,
+        key_char: char,
+        tone_style: ToneStyle,
+    ) -> TransformResult {
+        let len = self.letters.len();
+        for i in (0..len).rev() {
             if self.letters[i].base == target_base {
                 if self.letters[i].shape == VowelShape::Circumflex {
                     self.letters[i].shape = VowelShape::Plain;
                     self.reposition_existing_tone(tone_style);
                     self.disabled_for_word = true;
-                    return false;
+                    return TransformResult::Undone(self.shape_pos.take());
                 }
                 // Converting `ươ` -> `uô` (e.g. `bươn` + `o` -> `buôn`) clears horn on preceding `u`.
                 if target_base == 'o'
@@ -221,11 +248,12 @@ impl SyllableState {
                     self.letters[i - 1].shape = VowelShape::Plain;
                 }
                 self.letters[i].shape = VowelShape::Circumflex;
+                self.shape_pos = Some((len, key_char));
                 self.reposition_existing_tone(tone_style);
-                return true;
+                return TransformResult::Applied;
             }
         }
-        false
+        TransformResult::NotApplicable
     }
 
     /// Applies horn (`ơ`, `ư`, `ươ`) or breve (`ă`), allowing overwrite from `â`/`ô` (e.g. `Nâng`+`w` -> `Năng`).
@@ -235,7 +263,7 @@ impl SyllableState {
     ///   2. `ua` cluster: non-`qu` `ua` -> `ưa` (`suawr` -> `sửa`); `qu+a` -> `quă` (`quawn` -> `quăn`).
     ///   3. `oa` cluster: `o` stays plain, `a` -> `ă` (`hoawcj` -> `hoặc`, `xoawn` -> `xoăn`).
     ///   4. Fallback reverse scan on single vowels `a`, `o`, `u`.
-    fn apply_horn_or_breve(&mut self, tone_style: ToneStyle) -> bool {
+    fn apply_horn_or_breve(&mut self, key_char: char, tone_style: ToneStyle) -> TransformResult {
         let len = self.letters.len();
 
         // 1. `uo` cluster
@@ -248,11 +276,12 @@ impl SyllableState {
                             self.letters[i + 1].shape = VowelShape::Plain;
                             self.reposition_existing_tone(tone_style);
                             self.disabled_for_word = true;
-                            return false;
+                            return TransformResult::Undone(self.shape_pos.take());
                         }
                         self.letters[i + 1].shape = VowelShape::Horn;
+                        self.shape_pos = Some((len, key_char));
                         self.reposition_existing_tone(tone_style);
-                        return true;
+                        return TransformResult::Applied;
                     }
 
                     let has_trailing = i + 2 < len;
@@ -264,12 +293,13 @@ impl SyllableState {
                             self.letters[i + 1].shape = VowelShape::Plain;
                             self.reposition_existing_tone(tone_style);
                             self.disabled_for_word = true;
-                            return false;
+                            return TransformResult::Undone(self.shape_pos.take());
                         }
                         self.letters[i].shape = VowelShape::Horn;
                         self.letters[i + 1].shape = VowelShape::Horn;
+                        self.shape_pos = Some((len, key_char));
                         self.reposition_existing_tone(tone_style);
-                        return true;
+                        return TransformResult::Applied;
                     } else {
                         // Open `uo` (e.g. `thuowr` -> `thuở`): horn `o` only; if a trailing
                         // coda/vowel is typed later (e.g. `thuowng`), `process_char` auto-horns `u`.
@@ -278,11 +308,12 @@ impl SyllableState {
                             self.letters[i + 1].shape = VowelShape::Plain;
                             self.reposition_existing_tone(tone_style);
                             self.disabled_for_word = true;
-                            return false;
+                            return TransformResult::Undone(self.shape_pos.take());
                         }
                         self.letters[i + 1].shape = VowelShape::Horn;
+                        self.shape_pos = Some((len, key_char));
                         self.reposition_existing_tone(tone_style);
-                        return true;
+                        return TransformResult::Applied;
                     }
                 }
             }
@@ -298,22 +329,24 @@ impl SyllableState {
                             self.letters[i + 1].shape = VowelShape::Plain;
                             self.reposition_existing_tone(tone_style);
                             self.disabled_for_word = true;
-                            return false;
+                            return TransformResult::Undone(self.shape_pos.take());
                         }
                         self.letters[i + 1].shape = VowelShape::Breve;
+                        self.shape_pos = Some((len, key_char));
                         self.reposition_existing_tone(tone_style);
-                        return true;
+                        return TransformResult::Applied;
                     } else {
                         if self.letters[i].shape == VowelShape::Horn {
                             self.letters[i].shape = VowelShape::Plain;
                             self.reposition_existing_tone(tone_style);
                             self.disabled_for_word = true;
-                            return false;
+                            return TransformResult::Undone(self.shape_pos.take());
                         }
                         self.letters[i].shape = VowelShape::Horn;
                         self.letters[i + 1].shape = VowelShape::Plain;
+                        self.shape_pos = Some((len, key_char));
                         self.reposition_existing_tone(tone_style);
-                        return true;
+                        return TransformResult::Applied;
                     }
                 }
             }
@@ -327,12 +360,13 @@ impl SyllableState {
                         self.letters[i + 1].shape = VowelShape::Plain;
                         self.reposition_existing_tone(tone_style);
                         self.disabled_for_word = true;
-                        return false;
+                        return TransformResult::Undone(self.shape_pos.take());
                     }
                     self.letters[i].shape = VowelShape::Plain;
                     self.letters[i + 1].shape = VowelShape::Breve;
+                    self.shape_pos = Some((len, key_char));
                     self.reposition_existing_tone(tone_style);
-                    return true;
+                    return TransformResult::Applied;
                 }
             }
         }
@@ -345,11 +379,12 @@ impl SyllableState {
                         self.letters[i].shape = VowelShape::Plain;
                         self.reposition_existing_tone(tone_style);
                         self.disabled_for_word = true;
-                        return false;
+                        return TransformResult::Undone(self.shape_pos.take());
                     }
                     self.letters[i].shape = VowelShape::Breve;
+                    self.shape_pos = Some((len, key_char));
                     self.reposition_existing_tone(tone_style);
-                    return true;
+                    return TransformResult::Applied;
                 }
                 'o' | 'u' => {
                     if self.letters[i].base == 'u'
@@ -364,36 +399,37 @@ impl SyllableState {
                         self.letters[i].shape = VowelShape::Plain;
                         self.reposition_existing_tone(tone_style);
                         self.disabled_for_word = true;
-                        return false;
+                        return TransformResult::Undone(self.shape_pos.take());
                     }
                     self.letters[i].shape = VowelShape::Horn;
+                    self.shape_pos = Some((len, key_char));
                     self.reposition_existing_tone(tone_style);
-                    return true;
+                    return TransformResult::Applied;
                 }
                 _ => {}
             }
         }
-        false
+        TransformResult::NotApplicable
     }
 
-    fn try_transform(&mut self, c: char, tone_style: ToneStyle) -> bool {
+    fn try_transform(&mut self, c: char, tone_style: ToneStyle) -> TransformResult {
         if self.disabled_for_word {
-            return false;
+            return TransformResult::NotApplicable;
         }
         match c.to_ascii_lowercase() {
-            's' => self.apply_tone(Tone::Acute, tone_style),
-            'f' => self.apply_tone(Tone::Grave, tone_style),
-            'r' => self.apply_tone(Tone::HookAbove, tone_style),
-            'x' => self.apply_tone(Tone::Tilde, tone_style),
-            'j' => self.apply_tone(Tone::DotBelow, tone_style),
+            's' => self.apply_tone(Tone::Acute, c, tone_style),
+            'f' => self.apply_tone(Tone::Grave, c, tone_style),
+            'r' => self.apply_tone(Tone::HookAbove, c, tone_style),
+            'x' => self.apply_tone(Tone::Tilde, c, tone_style),
+            'j' => self.apply_tone(Tone::DotBelow, c, tone_style),
             'z' => self.remove_tone(),
-            'd' => self.apply_d_bar(),
-            'a' => self.apply_circumflex('a', tone_style),
-            'e' => self.apply_circumflex('e', tone_style),
-            'o' => self.apply_circumflex('o', tone_style),
+            'd' => self.apply_d_bar(c),
+            'a' => self.apply_circumflex('a', c, tone_style),
+            'e' => self.apply_circumflex('e', c, tone_style),
+            'o' => self.apply_circumflex('o', c, tone_style),
             // No standalone `w -> ư` shorthand: `w` only modifies existing `a`, `o`, `u`, `uo`.
-            'w' => self.apply_horn_or_breve(tone_style),
-            _ => false,
+            'w' => self.apply_horn_or_breve(c, tone_style),
+            _ => TransformResult::NotApplicable,
         }
     }
 }
@@ -471,14 +507,6 @@ impl InputEngine for TelexEngine {
 
         if word.disabled_for_word {
             word.raw_keys.push(c);
-            if auto_restore && word.tone_undone {
-                // Continuing to type after a tone double-tap (`b-u-f-f` + `e` -> `buffer`,
-                // `e-r-r` + `o` -> `error`, `p-a-s-s` + `w` -> `password`): restore the doubled letter.
-                let batch = word
-                    .restore_to_raw()
-                    .unwrap_or_else(|| diff_words_to_output(&old_rendered, &word.rendered));
-                return Some(batch);
-            }
             word.letters.push(Letter::from_ascii(c));
             let new_rendered = word.render_buffer();
             word.rendered = new_rendered.clone();
@@ -486,18 +514,40 @@ impl InputEngine for TelexEngine {
         }
 
         word.raw_keys.push(c);
-        let transformed = word.try_transform(c, tone_style);
-
-        if !transformed {
-            word.letters.push(Letter::from_ascii(c));
-            if word.disabled_for_word {
-                // For non-tone double-tap undo (e.g. `suaww` -> `suaw`, `buowwno` -> `buowno`),
-                // sync `raw_keys` 1-to-1 with `letters`. For tone double-tap undo (`tone_undone`),
-                // retain full `raw_keys` so continuing to type (`buffer`, `error`) restores both letters.
-                if !word.tone_undone {
-                    word.raw_keys = word.letters.iter().map(Letter::render).collect();
+        match word.try_transform(c, tone_style) {
+            TransformResult::Applied => {}
+            TransformResult::Undone(orig_pos) => {
+                // Undo a Telex tone/shape/đ modifier:
+                // - If undoing leaves the syllable plain ASCII, restore ONE literal key at its
+                //   original position (`t-e-s-t`+`s` -> `test`, `t-e-s-s-t` -> `test`,
+                //   `b-o-o-t`+`o` -> `boot`, `b-e-e-n`+`e` -> `been`, `m-o-r-e`+`r` -> `more`).
+                // - If another diacritic remains (e.g. `tiếng`+`s` still has `ê`), append `c` at
+                //   the end (`tiêngs`).
+                // - Always sync `raw_keys` 1-to-1 with `letters` so continuing to type after undo
+                //   NEVER duplicates the canceled modifier (`tesst`, `besst`, `casse`).
+                if !word.has_any_diacritic() {
+                    if let Some((pos, orig_ch)) = orig_pos {
+                        let insert_idx = pos.min(word.letters.len());
+                        let ch_to_insert = if insert_idx == word.letters.len() {
+                            c
+                        } else {
+                            orig_ch
+                        };
+                        word.letters
+                            .insert(insert_idx, Letter::from_ascii(ch_to_insert));
+                    } else {
+                        word.letters.push(Letter::from_ascii(c));
+                    }
+                } else {
+                    word.letters.push(Letter::from_ascii(c));
                 }
-            } else {
+                word.raw_keys = word.letters.iter().map(Letter::render).collect();
+                word.tone_pos = None;
+                word.shape_pos = None;
+                word.d_bar_pos = None;
+            }
+            TransformResult::NotApplicable => {
+                word.letters.push(Letter::from_ascii(c));
                 let len = word.letters.len();
                 if len >= 3 {
                     // Auto-expand `ưo + trailing` -> `ươ + trailing` (e.g. `dduwocj` -> `được`)
@@ -541,10 +591,6 @@ impl InputEngine for TelexEngine {
         let mut restore_batch = None;
         if let Some(mut word) = self.active_word.take() {
             if !word.letters.is_empty() {
-                if word.tone_undone {
-                    word.tone_undone = false;
-                    word.raw_keys = word.letters.iter().map(Letter::render).collect();
-                }
                 if sep == ' '
                     && self.auto_restore_non_vn
                     && !word.disabled_for_word
@@ -574,10 +620,7 @@ impl InputEngine for TelexEngine {
                 return None;
             }
 
-            if word.tone_undone {
-                word.tone_undone = false;
-                word.raw_keys = word.letters.iter().map(Letter::render).collect();
-            } else if word.disabled_for_word {
+            if word.disabled_for_word {
                 word.raw_keys.pop();
             } else if !word.has_any_diacritic() {
                 word.raw_keys = word.letters.iter().map(Letter::render).collect();
@@ -588,6 +631,29 @@ impl InputEngine for TelexEngine {
                     .rposition(|ch| ch.to_ascii_lowercase() == popped_letter.base)
                 {
                     word.raw_keys.remove(pos);
+                }
+            }
+
+            let new_len = word.letters.len();
+            if word.current_tone() == Tone::None {
+                word.tone_pos = None;
+            } else if let Some((pos, _)) = &mut word.tone_pos {
+                if *pos > new_len {
+                    *pos = new_len;
+                }
+            }
+            if !word.letters.iter().any(|l| l.shape != VowelShape::Plain) {
+                word.shape_pos = None;
+            } else if let Some((pos, _)) = &mut word.shape_pos {
+                if *pos > new_len {
+                    *pos = new_len;
+                }
+            }
+            if !word.letters.iter().any(|l| l.d_bar) {
+                word.d_bar_pos = None;
+            } else if let Some((pos, _)) = &mut word.d_bar_pos {
+                if *pos > new_len {
+                    *pos = new_len;
                 }
             }
 
@@ -1014,14 +1080,124 @@ mod tests {
     #[test]
     fn auto_restore_suite_3_immediate_restore_bad_coda_or_vowel_after_coda() {
         let words = [
-            "server", "config", "code", "return", "import", "export", "buffer", "local", "linux",
+            "server", "config", "code", "return", "import", "export", "local", "linux",
             "github", "kernel", "driver", "wayland", "systemd", "Server", "Config", "Kernel",
-            "Buffer", "error", "array", "coffee", "password", "ERROR",
         ];
         for w in words {
             let mut engine = TelexEngine::new(ToneStyle::New);
             assert_eq!(simulate_typing(&mut engine, w), w, "immediate restore failed for '{}'", w);
         }
+    }
+
+    #[test]
+    fn telex_double_tap_undo_never_duplicates_modifier_and_restores_original_position() {
+        let cases = [
+            // Double-tap undo mid-word (never `tesst`, `besst`, `casse`, `morre`, `parrt`, `lefft`, `texxt`)
+            ("tesst", "test"),
+            ("besst", "best"),
+            ("lisst", "list"),
+            ("russt", "rust"),
+            ("posst", "post"),
+            ("hosst", "host"),
+            ("casse", "case"),
+            ("basse", "base"),
+            ("morre", "more"),
+            ("corre", "core"),
+            ("herre", "here"),
+            ("parrt", "part"),
+            ("porrt", "port"),
+            ("lefft", "left"),
+            ("sofft", "soft"),
+            ("texxt", "text"),
+            ("nexxt", "next"),
+            ("serrver", "server"),
+            ("Tesst", "Test"),
+            ("TESST", "TEST"),
+            // Undo at end of word after tone key was typed earlier (`tét` + `s` -> `test`, NOT `tets`/`tesst`!)
+            ("tests", "test"),
+            ("Tests", "Test"),
+            ("TESTS", "TEST"),
+            ("testsing", "testing"),
+            ("testss", "tests"),
+            ("bests", "best"),
+            ("lists", "list"),
+            ("rusts", "rust"),
+            ("posts", "post"),
+            ("cases", "case"),
+            ("morer", "more"),
+            ("corer", "core"),
+            ("carer", "care"),
+            ("partr", "part"),
+            ("portr", "port"),
+            ("leftf", "left"),
+            ("textx", "text"),
+            // When tone was actually typed at the end (`t-e-t-s` + `s`), keeps it at the end (`tets`)
+            ("tetss", "tets"),
+            // Undo tone while circumflex remains (`h-e-r-e` -> `hể`, `tieengs` -> `tiếng`) preserves circumflex
+            ("herer", "hêr"),
+            ("tieengss", "tiêngs"),
+            // Vowel-shape and `đ` undo also restore at original position
+            ("booto", "boot"),
+            ("booot", "boot"),
+            ("beene", "been"),
+            ("beeen", "been"),
+            ("seene", "seen"),
+            ("keepe", "keep"),
+            ("meete", "meet"),
+            ("toioo", "toio"),
+            ("tooio", "tooi"),
+            ("sawnw", "sawn"),
+            ("dadd", "dad"),
+            ("didd", "did"),
+            ("ddad", "dda"),
+            // Standard triple-tap for literal double tone consonants in Telex
+            ("bufffer", "buffer"),
+            ("Bufffer", "Buffer"),
+            ("errror", "error"),
+            ("ERRROR", "ERROR"),
+            ("arrray", "array"),
+            ("cofffee", "coffee"),
+            ("passsword", "password"),
+            // Tone overwrite / removal followed by undo must NOT leak old tone letters
+            ("tasff", "taf"),
+            ("teszss", "tes"),
+        ];
+
+        for (raw, expected) in cases {
+            let mut engine = TelexEngine::new(ToneStyle::New);
+            assert_eq!(
+                simulate_typing(&mut engine, raw),
+                expected,
+                "Telex undo failed for input '{}'",
+                raw
+            );
+        }
+
+        // `t-e-s-t` (`tét`) -> Backspace (`té`) -> `s` (`tes`) -> `t` -> `"test"` (never `"tesst"`)
+        let mut engine = TelexEngine::new(ToneStyle::New);
+        let mut screen: Vec<char> = Vec::new();
+        for ch in "test".chars() {
+            sim_char(&mut engine, &mut screen, ch);
+        }
+        assert_eq!(screen.iter().collect::<String>(), "tét");
+        sim_backspace(&mut engine, &mut screen);
+        assert_eq!(screen.iter().collect::<String>(), "té");
+        sim_char(&mut engine, &mut screen, 's');
+        assert_eq!(screen.iter().collect::<String>(), "tes");
+        sim_char(&mut engine, &mut screen, 't');
+        assert_eq!(screen.iter().collect::<String>(), "test");
+
+        // Word History Restoration: `t-e-s-t` + Space (`tét `) -> Backspace (`tét`) -> `s` -> `"test"`
+        let mut eng2 = TelexEngine::new(ToneStyle::New);
+        let mut scr2: Vec<char> = Vec::new();
+        for ch in "test ".chars() {
+            sim_char(&mut eng2, &mut scr2, ch);
+        }
+        assert_eq!(scr2.iter().collect::<String>(), "tét ");
+        sim_backspace(&mut eng2, &mut scr2);
+        assert_eq!(scr2.iter().collect::<String>(), "tét");
+        sim_char(&mut eng2, &mut scr2, 's');
+        assert_eq!(scr2.iter().collect::<String>(), "test");
     }
 
     #[test]
