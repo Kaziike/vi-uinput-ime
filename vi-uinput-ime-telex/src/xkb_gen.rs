@@ -812,6 +812,302 @@ pub fn uninstall_x11_system_xkb(root_dir: &std::path::Path) -> anyhow::Result<()
     Ok(())
 }
 
+/// Map a Linux evdev carrier `Key` from `VN_KEY_SLOTS` to its Android `.kcm` key identifier
+/// in `/system/usr/keychars/Generic.kcm`.
+pub fn android_kcm_key_name(key: Key) -> Option<&'static str> {
+    match key {
+        Key::KEY_0 => Some("0"),
+        Key::KEY_1 => Some("1"),
+        Key::KEY_2 => Some("2"),
+        Key::KEY_3 => Some("3"),
+        Key::KEY_4 => Some("4"),
+        Key::KEY_5 => Some("5"),
+        Key::KEY_6 => Some("6"),
+        Key::KEY_7 => Some("7"),
+        Key::KEY_8 => Some("8"),
+        Key::KEY_9 => Some("9"),
+        Key::KEY_MINUS => Some("MINUS"),
+        Key::KEY_EQUAL => Some("EQUALS"),
+        Key::KEY_LEFTBRACE => Some("LEFT_BRACKET"),
+        Key::KEY_RIGHTBRACE => Some("RIGHT_BRACKET"),
+        Key::KEY_SEMICOLON => Some("SEMICOLON"),
+        Key::KEY_APOSTROPHE => Some("APOSTROPHE"),
+        Key::KEY_GRAVE => Some("GRAVE"),
+        Key::KEY_BACKSLASH => Some("BACKSLASH"),
+        Key::KEY_COMMA => Some("COMMA"),
+        Key::KEY_DOT => Some("PERIOD"),
+        Key::KEY_SLASH => Some("SLASH"),
+        Key::KEY_Q => Some("Q"),
+        Key::KEY_W => Some("W"),
+        Key::KEY_E => Some("E"),
+        Key::KEY_R => Some("R"),
+        Key::KEY_T => Some("T"),
+        Key::KEY_Y => Some("Y"),
+        Key::KEY_U => Some("U"),
+        Key::KEY_I => Some("I"),
+        Key::KEY_O => Some("O"),
+        Key::KEY_P => Some("P"),
+        Key::KEY_A => Some("A"),
+        Key::KEY_S => Some("S"),
+        Key::KEY_D => Some("D"),
+        _ => None,
+    }
+}
+
+/// Format a Unicode BMP scalar value for Android `.kcm` files (e.g. `'\u00e9'`, `'\u1ebf'`).
+pub fn format_kcm_unicode(c: char) -> String {
+    format!("'\\u{:04x}'", c as u32)
+}
+
+const WAYDROID_KL_START_MARKER: &str = "# vi-uinput-ime-start";
+const WAYDROID_KL_END_MARKER: &str = "# vi-uinput-ime-end";
+const WAYDROID_KCM_HEADER: &str =
+    "# Patched by vi-uinput-ime (134 Vietnamese chars via fn/fn+ralt; CapsLock-immune)";
+
+/// Idempotently patch Android `Generic.kl` to bind `LEVEL5_MODIFIER_KEY` (`KEY_MACRO`, evdev 112)
+/// to `FUNCTION` and `LEVEL3_MODIFIER_KEY` (`KEY_SETUP`, evdev 141) to `ALT_RIGHT`.
+pub fn patch_waydroid_kl(content: &str) -> String {
+    let l5_code = LEVEL5_MODIFIER_KEY.code();
+    let l3_code = LEVEL3_MODIFIER_KEY.code();
+    let l5_prefix = format!("key {}", l5_code);
+    let l3_prefix = format!("key {}", l3_code);
+
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    let mut in_marker_block = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == WAYDROID_KL_START_MARKER {
+            in_marker_block = true;
+            continue;
+        }
+        if in_marker_block {
+            if trimmed == WAYDROID_KL_END_MARKER {
+                in_marker_block = false;
+            }
+            continue;
+        }
+        // Comment out any stray active binding for our two modifier scancodes to prevent duplicates
+        let is_active_conflict = (trimmed.starts_with(&l5_prefix)
+            && trimmed
+                .as_bytes()
+                .get(l5_prefix.len())
+                .map_or(false, |b| b.is_ascii_whitespace()))
+            || (trimmed.starts_with(&l3_prefix)
+                && trimmed
+                    .as_bytes()
+                    .get(l3_prefix.len())
+                    .map_or(false, |b| b.is_ascii_whitespace()));
+        if is_active_conflict {
+            cleaned_lines.push(format!("# {} (replaced by vi-uinput-ime)", line));
+        } else {
+            cleaned_lines.push(line.to_string());
+        }
+    }
+
+    while cleaned_lines.last().map_or(false, |l| l.is_empty()) {
+        cleaned_lines.pop();
+    }
+
+    let mut out = cleaned_lines.join("\n");
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    let _ = writeln!(out, "{WAYDROID_KL_START_MARKER}");
+    let _ = writeln!(out, "key {:<5} FUNCTION", l5_code);
+    let _ = writeln!(out, "key {:<5} ALT_RIGHT", l3_code);
+    let _ = writeln!(out, "{WAYDROID_KL_END_MARKER}");
+    out
+}
+
+/// Idempotently patch Android `Generic.kcm` to map all 134 Vietnamese accented characters across
+/// the 34 carrier keys in `VN_KEY_SLOTS` using `fn` (Level 5/6) and `fn+ralt` (Level 7/8),
+/// with explicit `+capslock` variants ordered from least specific to most specific so AOSP's
+/// `KeyCharacterMap` parser (which prepends behaviors) matches every combination accurately
+/// regardless of CapsLock state while leaving all base US and `Alt`/`Ctrl` bindings intact.
+pub fn patch_waydroid_kcm(content: &str) -> anyhow::Result<String> {
+    let mut slot_by_name: HashMap<&'static str, &VnKeySlot> =
+        HashMap::with_capacity(VN_KEY_SLOTS.len());
+    for slot in &VN_KEY_SLOTS {
+        let name = android_kcm_key_name(slot.key).ok_or_else(|| {
+            anyhow::anyhow!(
+                "carrier key {:?} ({}) has no Android KCM key name mapping",
+                slot.key,
+                slot.xkb_name
+            )
+        })?;
+        slot_by_name.insert(name, slot);
+    }
+
+    let mut out = String::with_capacity(content.len() + 12_288);
+    if !content.starts_with(WAYDROID_KCM_HEADER) {
+        out.push_str(WAYDROID_KCM_HEADER);
+        out.push('\n');
+    }
+
+    let mut current_slot: Option<&VnKeySlot> = None;
+    let mut patched_count = 0usize;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+
+        if current_slot.is_none() {
+            if let Some(rest) = trimmed.strip_prefix("key ") {
+                if let Some(key_name) = rest.strip_suffix('{').map(str::trim) {
+                    if let Some(&slot) = slot_by_name.get(key_name) {
+                        current_slot = Some(slot);
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        // Inside a matched carrier `key <NAME> { ... }` block
+        if trimmed == "}" {
+            let slot = current_slot.take().unwrap();
+            let l5 = format_kcm_unicode(slot.l5_lower);
+            let l6 = format_kcm_unicode(slot.l6_upper);
+            let _ = writeln!(out, "    fn:                                 {l5}");
+            let _ = writeln!(out, "    fn+capslock:                        {l5}");
+            let _ = writeln!(out, "    fn+shift:                           {l6}");
+            let _ = writeln!(out, "    fn+shift+capslock:                  {l6}");
+            if let Some((c7, c8)) = slot.l78 {
+                let l7 = format_kcm_unicode(c7);
+                let l8 = format_kcm_unicode(c8);
+                let _ = writeln!(out, "    fn+ralt:                            {l7}");
+                let _ = writeln!(out, "    fn+ralt+capslock:                   {l7}");
+                let _ = writeln!(out, "    fn+ralt+shift:                      {l8}");
+                let _ = writeln!(out, "    fn+ralt+shift+capslock:             {l8}");
+            }
+            out.push_str(line);
+            out.push('\n');
+            patched_count += 1;
+            continue;
+        }
+
+        // Strip any previously injected `fn` lines inside this carrier block for strict idempotency
+        if trimmed.starts_with("fn:") || trimmed.starts_with("fn+") {
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    if patched_count != VN_KEY_SLOTS.len() {
+        anyhow::bail!(
+            "patched only {}/{} carrier keys in Generic.kcm — source file may be incomplete or non-standard",
+            patched_count,
+            VN_KEY_SLOTS.len()
+        );
+    }
+
+    Ok(out)
+}
+
+/// Install Waydroid OverlayFS keymap files (`overlay/system/usr/keylayout/Generic.kl` and
+/// `overlay/system/usr/keychars/Generic.kcm`) from Waydroid's mounted `rootfs` without touching
+/// `system.img`. Returns `Ok(overlays_enabled)` indicating whether `waydroid.cfg` has
+/// `mount_overlays = True`.
+pub fn install_waydroid_keymap(waydroid_base: &std::path::Path) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    use std::os::unix::fs::PermissionsExt;
+
+    let src_kl = waydroid_base.join("rootfs/system/usr/keylayout/Generic.kl");
+    let src_kcm = waydroid_base.join("rootfs/system/usr/keychars/Generic.kcm");
+
+    let orig_kl = std::fs::read_to_string(&src_kl).with_context(|| {
+        format!(
+            "failed to read {} — ensure Waydroid is initialized and its container is running \
+             (e.g. `sudo waydroid container start` or `waydroid session start`) before installing",
+            src_kl.display()
+        )
+    })?;
+    let orig_kcm = std::fs::read_to_string(&src_kcm).with_context(|| {
+        format!(
+            "failed to read {} — ensure Waydroid container is running",
+            src_kcm.display()
+        )
+    })?;
+
+    let patched_kl = patch_waydroid_kl(&orig_kl);
+    let patched_kcm = patch_waydroid_kcm(&orig_kcm)?;
+
+    let dst_kl_dir = waydroid_base.join("overlay/system/usr/keylayout");
+    let dst_kcm_dir = waydroid_base.join("overlay/system/usr/keychars");
+    std::fs::create_dir_all(&dst_kl_dir)
+        .with_context(|| format!("failed to create {} (try running with sudo)", dst_kl_dir.display()))?;
+    std::fs::create_dir_all(&dst_kcm_dir)
+        .with_context(|| format!("failed to create {} (try running with sudo)", dst_kcm_dir.display()))?;
+
+    for dir in [
+        waydroid_base.join("overlay/system"),
+        waydroid_base.join("overlay/system/usr"),
+        dst_kl_dir.clone(),
+        dst_kcm_dir.clone(),
+    ] {
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let dst_kl = dst_kl_dir.join("Generic.kl");
+    let dst_kcm = dst_kcm_dir.join("Generic.kcm");
+    std::fs::write(&dst_kl, patched_kl)
+        .with_context(|| format!("failed to write {}", dst_kl.display()))?;
+    std::fs::write(&dst_kcm, patched_kcm)
+        .with_context(|| format!("failed to write {}", dst_kcm.display()))?;
+    std::fs::set_permissions(&dst_kl, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::set_permissions(&dst_kcm, std::fs::Permissions::from_mode(0o644))?;
+
+    let cfg_path = waydroid_base.join("waydroid.cfg");
+    let overlays_enabled = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .map(|cfg| {
+            cfg.lines().any(|line| {
+                let mut parts = line.splitn(2, '=');
+                let key = parts.next().map(str::trim).unwrap_or("");
+                let val = parts.next().map(str::trim).unwrap_or("");
+                key.eq_ignore_ascii_case("mount_overlays") && val.eq_ignore_ascii_case("true")
+            })
+        })
+        .unwrap_or(true);
+
+    Ok(overlays_enabled)
+}
+
+/// Remove the Waydroid OverlayFS keymap files installed by `install_waydroid_keymap` and prune
+/// empty overlay subdirectories under `overlay/system` (never touching `overlay/vendor` or `images`).
+pub fn uninstall_waydroid_keymap(waydroid_base: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    for rel in [
+        "overlay/system/usr/keylayout/Generic.kl",
+        "overlay/system/usr/keychars/Generic.kcm",
+    ] {
+        let p = waydroid_base.join(rel);
+        if p.exists() {
+            std::fs::remove_file(&p)
+                .with_context(|| format!("failed to remove {} (try running with sudo)", p.display()))?;
+        }
+    }
+
+    for rel_dir in [
+        "overlay/system/usr/keylayout",
+        "overlay/system/usr/keychars",
+        "overlay/system/usr",
+        "overlay/system",
+    ] {
+        let d = waydroid_base.join(rel_dir);
+        if d.exists() {
+            // `remove_dir` only succeeds if the directory is empty, so user overlays stay safe.
+            let _ = std::fs::remove_dir(&d);
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,5 +1309,93 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn waydroid_keymap_patch_install_and_uninstall_cover_all_134_chars_idempotently() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "vi_uinput_waydroid_test_telex_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        std::fs::create_dir_all(tmp_base.join("rootfs/system/usr/keylayout")).unwrap();
+        std::fs::create_dir_all(tmp_base.join("rootfs/system/usr/keychars")).unwrap();
+        std::fs::create_dir_all(tmp_base.join("overlay/vendor")).unwrap();
+
+        let orig_kl = "\
+key 11    0
+key 51    COMMA
+# key 112 \"KEY_MACRO\"
+# key 141 \"KEY_SETUP\"
+";
+        let mut orig_kcm = String::from("type FULL\n\n");
+        let mut seen_android_names = HashSet::new();
+        for slot in VN_KEY_SLOTS {
+            let name = android_kcm_key_name(slot.key).expect("every carrier key needs KCM name");
+            assert!(
+                seen_android_names.insert(name),
+                "Duplicate Android KCM key name {}",
+                name
+            );
+            let _ = writeln!(orig_kcm, "key {name} {{");
+            let _ = writeln!(orig_kcm, "    label:                              '{name}'");
+            let _ = writeln!(orig_kcm, "    base:                               'x'");
+            let _ = writeln!(orig_kcm, "    shift:                              'X'");
+            if name == "E" {
+                let _ = writeln!(orig_kcm, "    alt:                                '\\u0301'");
+            }
+            let _ = writeln!(orig_kcm, "}}\n");
+        }
+        std::fs::write(tmp_base.join("rootfs/system/usr/keylayout/Generic.kl"), orig_kl).unwrap();
+        std::fs::write(tmp_base.join("rootfs/system/usr/keychars/Generic.kcm"), &orig_kcm).unwrap();
+        std::fs::write(tmp_base.join("waydroid.cfg"), "[waydroid]\nmount_overlays = True\n").unwrap();
+
+        let overlays_enabled = install_waydroid_keymap(&tmp_base).unwrap();
+        assert!(overlays_enabled);
+
+        let kl_after_1 =
+            std::fs::read_to_string(tmp_base.join("overlay/system/usr/keylayout/Generic.kl"))
+                .unwrap();
+        let kcm_after_1 =
+            std::fs::read_to_string(tmp_base.join("overlay/system/usr/keychars/Generic.kcm"))
+                .unwrap();
+
+        assert!(kl_after_1.contains("key 112   FUNCTION"));
+        assert!(kl_after_1.contains("key 141   ALT_RIGHT"));
+        // Original stock alt rule on E must remain untouched
+        assert!(kcm_after_1.contains("alt:                                '\\u0301'"));
+        // Every single one of the 134 Vietnamese chars must appear with exact Android `\uXXXX` escape
+        for slot in VN_KEY_SLOTS {
+            assert!(kcm_after_1.contains(&format_kcm_unicode(slot.l5_lower)));
+            assert!(kcm_after_1.contains(&format_kcm_unicode(slot.l6_upper)));
+            if let Some((l7, l8)) = slot.l78 {
+                assert!(kcm_after_1.contains(&format_kcm_unicode(l7)));
+                assert!(kcm_after_1.contains(&format_kcm_unicode(l8)));
+            }
+        }
+
+        // Strict idempotency: patching an already-patched KL/KCM produces identical output
+        assert_eq!(patch_waydroid_kl(&kl_after_1), kl_after_1);
+        assert_eq!(patch_waydroid_kcm(&kcm_after_1).unwrap(), kcm_after_1);
+
+        // Uninstall removes overlay files & empty system dirs while keeping overlay/vendor intact
+        uninstall_waydroid_keymap(&tmp_base).unwrap();
+        assert!(!tmp_base.join("overlay/system/usr/keylayout/Generic.kl").exists());
+        assert!(!tmp_base.join("overlay/system/usr/keychars/Generic.kcm").exists());
+        assert!(!tmp_base.join("overlay/system").exists());
+        assert!(tmp_base.join("overlay/vendor").exists());
+
+        // If Waydroid is installed and running on this host, smoke-test patching its real Generic.kcm read-only
+        let live_kcm = std::path::Path::new("/var/lib/waydroid/rootfs/system/usr/keychars/Generic.kcm");
+        let live_kl = std::path::Path::new("/var/lib/waydroid/rootfs/system/usr/keylayout/Generic.kl");
+        if let (Ok(kcm_raw), Ok(kl_raw)) = (std::fs::read_to_string(live_kcm), std::fs::read_to_string(live_kl)) {
+            let live_patched_kl = patch_waydroid_kl(&kl_raw);
+            assert!(live_patched_kl.contains("key 112   FUNCTION"));
+            assert!(live_patched_kl.contains("key 141   ALT_RIGHT"));
+            let live_patched_kcm = patch_waydroid_kcm(&kcm_raw).expect("patch live Waydroid Generic.kcm");
+            assert_eq!(patch_waydroid_kcm(&live_patched_kcm).unwrap(), live_patched_kcm);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_base);
     }
 }

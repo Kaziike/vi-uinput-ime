@@ -66,3 +66,11 @@ systemctl --user restart vi-uinput-ime-telex-ipc.service
 
 ### Hyprland / Sway / X11 ()
 
+### Waydroid (Android trên Wayland — cài qua OverlayFS, an toàn khi OTA)
+Waydroid đọc raw `evdev` qua Android `Generic.kl`/`Generic.kcm` (bỏ qua XKB của host). Để gõ tiếng Việt trực tiếp trong Waydroid:
+```bash
+sudo /usr/local/bin/vi-uinput-ime-telex --install-waydroid-keymap
+waydroid session stop && sudo systemctl restart waydroid-container
+# (Gỡ sạch bất cứ lúc nào: sudo /usr/local/bin/vi-uinput-ime-telex --uninstall-waydroid-keymap)
+```
+

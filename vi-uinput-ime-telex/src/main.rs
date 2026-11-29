@@ -482,6 +482,35 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if args.iter().any(|a| a == "--install-waydroid-keymap") {
+        let waydroid_base = std::path::Path::new("/var/lib/waydroid");
+        let overlays_enabled = xkb_gen::install_waydroid_keymap(waydroid_base)?;
+        info!(
+            "Installed Waydroid OverlayFS Vietnamese keymap (134 chars, CapsLock-immune) into {}/overlay:",
+            waydroid_base.display()
+        );
+        info!("  {}/overlay/system/usr/keylayout/Generic.kl (key 112 FUNCTION, key 141 ALT_RIGHT)", waydroid_base.display());
+        info!("  {}/overlay/system/usr/keychars/Generic.kcm (34 carrier keys / 134 VN chars)", waydroid_base.display());
+        if !overlays_enabled {
+            warn!(
+                "`mount_overlays = True` was NOT found in {}/waydroid.cfg — enable it so Waydroid loads the overlay!",
+                waydroid_base.display()
+            );
+        }
+        info!("Restart Waydroid to apply: `waydroid session stop && sudo systemctl restart waydroid-container`");
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--uninstall-waydroid-keymap") {
+        let waydroid_base = std::path::Path::new("/var/lib/waydroid");
+        xkb_gen::uninstall_waydroid_keymap(waydroid_base)?;
+        info!(
+            "Removed Waydroid OverlayFS keymap files from {}/overlay/system (restart waydroid-container to apply).",
+            waydroid_base.display()
+        );
+        return Ok(());
+    }
+
     let config = if let Some(pos) = args.iter().position(|a| a == "--config") {
         let path = PathBuf::from(args.get(pos + 1).expect("missing path after --config"));
         AppConfig::load_from_file(&path)?
