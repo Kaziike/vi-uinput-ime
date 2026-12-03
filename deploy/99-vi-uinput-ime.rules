@@ -1,0 +1,5 @@
+# /etc/udev/rules.d/99-vi-uinput-ime.rules
+# Static node + POSIX ACL for dedicated `vi-ime` system group.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="vi-ime", MODE="0660", OPTIONS+="static_node=uinput"
+ACTION=="add|change", KERNEL=="uinput", SUBSYSTEM=="misc", RUN+="/usr/bin/setfacl -m g::rw,g:vi-ime:rw,m::rw /dev/uinput"
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event[0-9]*", RUN+="/usr/bin/setfacl -m g:vi-ime:rw /dev/input/%k"

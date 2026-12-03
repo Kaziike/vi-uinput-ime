@@ -1,0 +1,62 @@
+# /etc/vi-uinput-ime/config.toml
+
+[general]
+# Input method: "telex" or "vni"
+input_method = "telex"
+# Tone placement: "new" (hoà, thuý) or "old" (hòa, thúy)
+tone_style = "new"
+enabled_on_start = true
+# Auto-pause when desktop layout != `vi_uinput`
+sync_desktop_layout = true
+# Restore non-Vietnamese words to raw ASCII
+auto_restore_non_vn = true
+state_file = "/run/vi-uinput-ime/state"
+xkb_keymap_path = "/etc/vi-uinput-ime/vn_virtual.xkb"
+ipc_socket_path = "/run/vi-uinput-ime/ipc.sock"
+device_include = []
+device_exclude = []
+# Window classes that auto-pause IME to raw PassThrough
+passthrough_apps = []
+# Browsers needing inline-autocomplete selection break before synthetic Backspace
+# (Active globally on GNOME/KDE Wayland when non-empty; set `[]` to disable)
+browser_autocomplete_fix_apps = [
+    "chromium",
+    "google-chrome",
+    "brave",
+    "firefox",
+    "microsoft-edge",
+    "vivaldi",
+    "zen",
+    "opera",
+]
+
+[hotkey]
+# "none" (recommended on GNOME/KDE), "ctrl+space", or "super+space"
+toggle = "none"
+
+[delays]
+default_ms = 2
+xwayland_ms = 8
+
+[delays.apps]
+foot = 0
+alacritty = 1
+kitty = 1
+wezterm = 1
+ghostty = 1
+nautilus = 1
+dolphin = 1
+chromium = 4
+google-chrome = 4
+brave = 4
+brave-browser = 4
+firefox = 3
+code = 5
+code-oss = 5
+codium = 5
+discord = 5
+slack = 5
+obsidian = 4
+steam = 8
+jetbrains = 7
+libreoffice = 6

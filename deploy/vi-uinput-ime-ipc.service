@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/vi-uinput-ime-ipc.service
+
+[Unit]
+Description=Desktop Layout & Compositor IPC Bridge for vi-uinput-ime
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/vi-uinput-ime --ipc-bridge --ipc-socket /run/vi-uinput-ime/ipc.sock
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
