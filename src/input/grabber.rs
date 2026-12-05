@@ -340,6 +340,7 @@ impl Drop for FdUngrabToken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterEvent {
     RawKey { code: Key, value: i32 },
+    RemoteShadowKey { code: Key, value: i32 },
     CapsLockSync(bool),
     MouseReset,
     WindowFocusChanged { app_class: String, is_xwayland: bool },

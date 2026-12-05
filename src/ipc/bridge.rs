@@ -1,5 +1,7 @@
+use crate::config::AppConfig;
 use crate::input::grabber::RouterEvent;
 use anyhow::{Context, Result};
+use evdev::Key;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -19,9 +21,15 @@ pub enum IpcBridgeMessage {
     WindowFocusChanged { app_class: String, is_xwayland: bool },
     WorkspaceChanged,
     LayoutStateChanged { active: bool, layout_id: String },
+    RemoteShadowKey { code: u16, value: i32 },
+    MouseReset,
 }
 
 impl IpcBridgeMessage {
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::RemoteShadowKey { .. } | Self::MouseReset)
+    }
+
     pub fn from_router_event(ev: &RouterEvent) -> Option<Self> {
         match ev {
             RouterEvent::WindowFocusChanged {
@@ -38,6 +46,11 @@ impl IpcBridgeMessage {
                     layout_id: layout_id.clone(),
                 })
             }
+            RouterEvent::RemoteShadowKey { code, value } => Some(Self::RemoteShadowKey {
+                code: code.code(),
+                value: *value,
+            }),
+            RouterEvent::MouseReset => Some(Self::MouseReset),
             _ => None,
         }
     }
@@ -55,6 +68,11 @@ impl IpcBridgeMessage {
             Self::LayoutStateChanged { active, layout_id } => {
                 RouterEvent::LayoutStateChanged { active, layout_id }
             }
+            Self::RemoteShadowKey { code, value } => RouterEvent::RemoteShadowKey {
+                code: Key::new(code),
+                value,
+            },
+            Self::MouseReset => RouterEvent::MouseReset,
         }
     }
 }
@@ -188,7 +206,9 @@ pub async fn forward_events_to_socket(
                                     if matches!(msg, IpcBridgeMessage::LayoutStateChanged { .. }) {
                                         last_layout_payload = Some(line.clone());
                                     }
-                                    pending_payload = Some(line);
+                                    if !msg.is_transient() {
+                                        pending_payload = Some(line);
+                                    }
                                 }
                             }
                         }
@@ -217,7 +237,9 @@ pub async fn forward_events_to_socket(
                         }
                         if let Err(err) = writer.write_all(line.as_bytes()).await {
                             warn!("IPC bridge write failed ({}); reconnecting...", err);
-                            pending_payload = Some(line);
+                            if !msg.is_transient() {
+                                pending_payload = Some(line);
+                            }
                             conn = None;
                             tokio::time::sleep(reconnect_interval).await;
                         }
@@ -239,12 +261,16 @@ pub async fn forward_events_to_socket(
     }
 }
 
-pub async fn run_ipc_bridge(socket_path: PathBuf) -> Result<()> {
+pub async fn run_ipc_bridge(socket_path: PathBuf, config: &AppConfig) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel::<RouterEvent>();
-    crate::ipc::spawn_active_window_monitor(tx);
+    crate::ipc::spawn_active_window_monitor(tx, config.remote_inbound.x11_xtest_shadow_tap);
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    info!("Starting vi-uinput-ime --ipc-bridge -> {}", socket_path.display());
+    info!(
+        "Starting vi-uinput-ime --ipc-bridge -> {} (x11_xtest_shadow_tap={})",
+        socket_path.display(),
+        config.remote_inbound.x11_xtest_shadow_tap
+    );
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
@@ -301,6 +327,15 @@ mod tests {
                 is_xwayland: false,
             },
             RouterEvent::WorkspaceChanged,
+            RouterEvent::RemoteShadowKey {
+                code: Key::KEY_S,
+                value: 1,
+            },
+            RouterEvent::RemoteShadowKey {
+                code: Key::KEY_S,
+                value: 0,
+            },
+            RouterEvent::MouseReset,
             RouterEvent::LayoutStateChanged {
                 active: false,
                 layout_id: "xkb:us".to_string(),
@@ -379,6 +414,96 @@ mod tests {
         drop(bridge_tx);
         client_task.await.unwrap();
         server2.abort();
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn remote_shadow_key_and_mouse_reset_json_roundtrip() {
+        let press = IpcBridgeMessage::RemoteShadowKey {
+            code: Key::KEY_A.code(),
+            value: 1,
+        };
+        let json = serde_json::to_string(&press).expect("serialize RemoteShadowKey");
+        let parsed: IpcBridgeMessage =
+            serde_json::from_str(&json).expect("deserialize RemoteShadowKey");
+        assert_eq!(parsed, press);
+        assert_eq!(
+            parsed.clone().into_router_event(),
+            RouterEvent::RemoteShadowKey {
+                code: Key::KEY_A,
+                value: 1,
+            }
+        );
+        assert_eq!(
+            IpcBridgeMessage::from_router_event(&RouterEvent::RemoteShadowKey {
+                code: Key::KEY_A,
+                value: 1,
+            }),
+            Some(press)
+        );
+
+        let reset = IpcBridgeMessage::MouseReset;
+        let reset_json = serde_json::to_string(&reset).expect("serialize MouseReset");
+        let parsed_reset: IpcBridgeMessage =
+            serde_json::from_str(&reset_json).expect("deserialize MouseReset");
+        assert_eq!(parsed_reset, reset);
+        assert_eq!(parsed_reset.into_router_event(), RouterEvent::MouseReset);
+        assert_eq!(
+            IpcBridgeMessage::from_router_event(&RouterEvent::MouseReset),
+            Some(IpcBridgeMessage::MouseReset)
+        );
+    }
+
+    #[tokio::test]
+    async fn ipc_bridge_does_not_replay_stale_remote_shadow_keys_after_disconnect() {
+        let sock_path = unique_sock_path("ipc-no-replay");
+
+        let (bridge_tx, bridge_rx) = mpsc::unbounded_channel::<RouterEvent>();
+        let client_task = tokio::spawn(forward_events_to_socket(
+            sock_path.clone(),
+            bridge_rx,
+            Duration::from_millis(30),
+        ));
+
+        // Send a layout change and a transient RemoteShadowKey while daemon is offline.
+        let active_layout = RouterEvent::LayoutStateChanged {
+            active: true,
+            layout_id: "xkb:vi_uinput".to_string(),
+        };
+        bridge_tx.send(active_layout.clone()).unwrap();
+        bridge_tx
+            .send(RouterEvent::RemoteShadowKey {
+                code: Key::KEY_T,
+                value: 1,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Start daemon now — it should receive the layout state, NOT the stale RemoteShadowKey.
+        let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel::<RouterEvent>();
+        let server = spawn_ipc_server(&sock_path, daemon_tx).expect("spawn server");
+
+        let first = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, active_layout);
+
+        // Next event sent live should arrive cleanly with no stale key ahead of it.
+        let live_key = RouterEvent::RemoteShadowKey {
+            code: Key::KEY_O,
+            value: 1,
+        };
+        bridge_tx.send(live_key.clone()).unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, live_key);
+
+        drop(bridge_tx);
+        client_task.await.unwrap();
+        server.abort();
         let _ = fs::remove_file(&sock_path);
     }
 }

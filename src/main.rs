@@ -6,7 +6,7 @@ mod xkb_gen;
 
 use anyhow::Result;
 use config::{AppConfig, InputMethod, ToggleHotkey, ToneStyle};
-use engine::{ImeEngine, InputEngine};
+use engine::{diff_words_to_output, ImeEngine, InputEngine};
 use evdev::Key;
 use input::emitter::{spawn_fifo_emitter, OutputItem, UinputSink};
 use input::grabber::{
@@ -136,6 +136,49 @@ fn is_word_terminator_key(code: Key) -> bool {
             | Key::KEY_KP8
             | Key::KEY_KP9
     )
+}
+
+fn key_to_terminator_char(code: Key, shift: bool) -> Option<char> {
+    let ch = match code {
+        Key::KEY_0 => if shift { ')' } else { '0' },
+        Key::KEY_1 => if shift { '!' } else { '1' },
+        Key::KEY_2 => if shift { '@' } else { '2' },
+        Key::KEY_3 => if shift { '#' } else { '3' },
+        Key::KEY_4 => if shift { '$' } else { '4' },
+        Key::KEY_5 => if shift { '%' } else { '5' },
+        Key::KEY_6 => if shift { '^' } else { '6' },
+        Key::KEY_7 => if shift { '&' } else { '7' },
+        Key::KEY_8 => if shift { '*' } else { '8' },
+        Key::KEY_9 => if shift { '(' } else { '9' },
+        Key::KEY_MINUS => if shift { '_' } else { '-' },
+        Key::KEY_EQUAL => if shift { '+' } else { '=' },
+        Key::KEY_LEFTBRACE => if shift { '{' } else { '[' },
+        Key::KEY_RIGHTBRACE => if shift { '}' } else { ']' },
+        Key::KEY_SEMICOLON => if shift { ':' } else { ';' },
+        Key::KEY_APOSTROPHE => if shift { '"' } else { '\'' },
+        Key::KEY_GRAVE => if shift { '~' } else { '`' },
+        Key::KEY_BACKSLASH => if shift { '|' } else { '\\' },
+        Key::KEY_COMMA => if shift { '<' } else { ',' },
+        Key::KEY_DOT => if shift { '>' } else { '.' },
+        Key::KEY_SLASH => if shift { '?' } else { '/' },
+        Key::KEY_KPSLASH => '/',
+        Key::KEY_KPASTERISK => '*',
+        Key::KEY_KPMINUS => '-',
+        Key::KEY_KPPLUS => '+',
+        Key::KEY_KPDOT => '.',
+        Key::KEY_KP0 => '0',
+        Key::KEY_KP1 => '1',
+        Key::KEY_KP2 => '2',
+        Key::KEY_KP3 => '3',
+        Key::KEY_KP4 => '4',
+        Key::KEY_KP5 => '5',
+        Key::KEY_KP6 => '6',
+        Key::KEY_KP7 => '7',
+        Key::KEY_KP8 => '8',
+        Key::KEY_KP9 => '9',
+        _ => return None,
+    };
+    Some(ch)
 }
 
 fn key_to_ime_char(method: InputMethod, code: Key, shift: bool, caps_lock: bool) -> Option<char> {
@@ -495,6 +538,107 @@ impl ImeRouter {
         items.push(OutputItem::PassThrough { code, value });
         (items, None)
     }
+
+    fn handle_remote_shadow_key(&mut self, code: Key, value: i32) -> Vec<OutputItem> {
+        // 1. Modifier keys: track modifier state only (XTest already delivered the modifier).
+        if self.mods.update(code, value) {
+            return Vec::new();
+        }
+
+        // 2. Key release: XTest already delivered release; nothing to emit.
+        if value == 0 {
+            return Vec::new();
+        }
+
+        // 3. Disabled / shortcut modifiers / navigation reset keys: clear engine buffer.
+        if !self.effective_enabled()
+            || self.mods.any_shortcut_modifier()
+            || is_context_reset_key(code)
+        {
+            self.engine.clear_all();
+            return Vec::new();
+        }
+
+        // 4. Word separators: Space restores non-VN words; Enter/Tab reset buffer only.
+        if matches!(
+            code,
+            Key::KEY_SPACE | Key::KEY_ENTER | Key::KEY_KPENTER | Key::KEY_TAB
+        ) {
+            let sep = match code {
+                Key::KEY_SPACE => ' ',
+                Key::KEY_TAB => '\t',
+                _ => '\n',
+            };
+            if let Some(mut restore_batch) = self.engine.process_separator(sep) {
+                if code == Key::KEY_SPACE {
+                    restore_batch.insert(0, OutputItem::Backspace);
+                    self.apply_browser_autocomplete_fix(&mut restore_batch);
+                    restore_batch.push(OutputItem::AsciiChar(' '));
+                    return restore_batch;
+                }
+            }
+            return Vec::new();
+        }
+
+        // 5. Backspace (press or repeat): XTest already erased 1 char in the app.
+        if code == Key::KEY_BACKSPACE {
+            let old_word = self.engine.current_word().to_string();
+            let _ = self.engine.process_backspace();
+            if old_word.is_empty() {
+                return Vec::new();
+            }
+            let mut expected_if_raw_bs = old_word;
+            expected_if_raw_bs.pop();
+            let new_rendered = self.engine.current_word();
+            if expected_if_raw_bs == new_rendered {
+                return Vec::new();
+            }
+            return diff_words_to_output(&expected_if_raw_bs, new_rendered);
+        }
+
+        // 6. IME input keys (Telex: A..Z | VNI: A..Z + unshifted 0..9).
+        if let Some(ch) = key_to_ime_char(
+            self.input_method,
+            code,
+            self.mods.shift(),
+            self.mods.caps_lock,
+        ) {
+            if value == 2 {
+                self.engine.clear_all();
+                return Vec::new();
+            }
+            if let Some(mut batch) = self.engine.process_char(ch) {
+                // Unmodified raw letter: XTest already delivered `ch` to the app (0ms latency).
+                if batch.as_slice() == [OutputItem::AsciiChar(ch)] {
+                    return Vec::new();
+                }
+                // Prepend 1 Backspace to erase the raw key XTest already sent to the app.
+                batch.insert(0, OutputItem::Backspace);
+                self.apply_browser_autocomplete_fix(&mut batch);
+                return batch;
+            }
+            return Vec::new();
+        }
+
+        // 7. Punctuation / word terminators triggering auto-restore; other keys clear buffer.
+        if value == 2 {
+            self.engine.clear_all();
+            return Vec::new();
+        }
+        if is_word_terminator_key(code) {
+            if let Some(mut restore_batch) = self.engine.process_separator('.') {
+                if let Some(sep_char) = key_to_terminator_char(code, self.mods.shift()) {
+                    restore_batch.insert(0, OutputItem::Backspace);
+                    self.apply_browser_autocomplete_fix(&mut restore_batch);
+                    restore_batch.push(OutputItem::AsciiChar(sep_char));
+                    return restore_batch;
+                }
+            }
+        } else {
+            self.engine.clear_all();
+        }
+        Vec::new()
+    }
 }
 
 fn write_state_file(path: &str, enabled: bool) {
@@ -665,7 +809,7 @@ async fn main() -> Result<()> {
         } else {
             PathBuf::from(&config.general.ipc_socket_path)
         };
-        return ipc::bridge::run_ipc_bridge(socket_path).await;
+        return ipc::bridge::run_ipc_bridge(socket_path, &config).await;
     }
 
     let sink = UinputSink::create()?;
@@ -706,7 +850,10 @@ async fn main() -> Result<()> {
         }
     };
 
-    ipc::spawn_active_window_monitor(router_tx.clone());
+    ipc::spawn_active_window_monitor(
+        router_tx.clone(),
+        config.remote_inbound.x11_xtest_shadow_tap,
+    );
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut router = ImeRouter::new(
@@ -802,6 +949,16 @@ async fn main() -> Result<()> {
                         if let Some(enabled) = toggled {
                             write_state_file(&config.general.state_file, enabled);
                             info!("Toggled IME -> {}", if enabled { "VI" } else { "EN" });
+                        }
+                    }
+                    RouterEvent::RemoteShadowKey { code, value } => {
+                        let items = router.handle_remote_shadow_key(code, value);
+                        if !items.is_empty() {
+                            let lead_ms = config.remote_inbound.xtest_lead_delay_ms;
+                            if lead_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(lead_ms)).await;
+                            }
+                            emitter.enqueue_batch(items);
                         }
                     }
                 }
@@ -1603,5 +1760,291 @@ mod tests {
         assert_eq!(u, vec![OutputItem::PassThrough { code: Key::KEY_A, value: 0 }]);
         assert!(router.set_window_passthrough(false));
         assert!(held.is_empty());
+    }
+
+    fn apply_output_to_screen(screen: &mut String, items: &[OutputItem]) {
+        for item in items {
+            match *item {
+                OutputItem::Backspace => {
+                    screen.pop();
+                }
+                OutputItem::EmptyChar => {
+                    screen.push(xkb_gen::EMPTY_CHAR);
+                }
+                OutputItem::VietnameseChar(c) | OutputItem::AsciiChar(c) => {
+                    screen.push(c);
+                }
+                OutputItem::SyncCapsLock(_) | OutputItem::PassThrough { .. } => {}
+            }
+        }
+    }
+
+    fn xtest_tap_key(
+        router: &mut ImeRouter,
+        screen: &mut String,
+        code: Key,
+    ) -> Vec<OutputItem> {
+        // 1. Simulate XTest raw key landing directly in the X11 app first.
+        match code {
+            Key::KEY_BACKSPACE => {
+                screen.pop();
+            }
+            Key::KEY_SPACE => {
+                screen.push(' ');
+            }
+            Key::KEY_ENTER | Key::KEY_KPENTER => {
+                screen.push('\n');
+            }
+            Key::KEY_TAB => {
+                screen.push('\t');
+            }
+            other => {
+                if let Some(ch) = key_to_ime_char(
+                    InputMethod::Vni,
+                    other,
+                    router.mods.shift(),
+                    router.mods.caps_lock,
+                )
+                .or_else(|| key_to_terminator_char(other, router.mods.shift()))
+                {
+                    screen.push(ch);
+                }
+            }
+        }
+
+        // 2. Shadow-Tap observes XTest press & emits corrective diff (if any).
+        let out = router.handle_remote_shadow_key(code, 1);
+        apply_output_to_screen(screen, &out);
+
+        // 3. XTest release must never emit anything.
+        let release_out = router.handle_remote_shadow_key(code, 0);
+        assert!(release_out.is_empty());
+
+        out
+    }
+
+    #[test]
+    fn remote_shadow_tap_telex_toans_zero_overhead_until_tone() {
+        let mut router = ImeRouter::new(
+            InputMethod::Telex,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        );
+        let mut screen = String::new();
+
+        for k in [Key::KEY_T, Key::KEY_O, Key::KEY_A, Key::KEY_N] {
+            let out = xtest_tap_key(&mut router, &mut screen, k);
+            assert!(out.is_empty(), "raw letter {:?} should emit empty batch", k);
+        }
+        assert_eq!(screen, "toan");
+
+        let tone_out = xtest_tap_key(&mut router, &mut screen, Key::KEY_S);
+        assert_eq!(
+            tone_out,
+            vec![
+                OutputItem::Backspace,
+                OutputItem::Backspace,
+                OutputItem::Backspace,
+                OutputItem::VietnameseChar('á'),
+                OutputItem::AsciiChar('n'),
+            ]
+        );
+        assert_eq!(screen, "toán");
+    }
+
+    #[test]
+    fn remote_shadow_tap_auto_restore_on_space_and_punctuation() {
+        // Telex: p-o-r-t-Space -> "port "
+        let mut telex = ImeRouter::new(
+            InputMethod::Telex,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        )
+        .with_auto_restore_non_vn(true);
+        let mut screen = String::new();
+        for k in [Key::KEY_P, Key::KEY_O, Key::KEY_R, Key::KEY_T] {
+            xtest_tap_key(&mut telex, &mut screen, k);
+        }
+        assert_eq!(screen, "pỏt");
+        let space_out = xtest_tap_key(&mut telex, &mut screen, Key::KEY_SPACE);
+        assert_eq!(
+            space_out,
+            vec![
+                OutputItem::Backspace,
+                OutputItem::Backspace,
+                OutputItem::Backspace,
+                OutputItem::AsciiChar('o'),
+                OutputItem::AsciiChar('r'),
+                OutputItem::AsciiChar('t'),
+                OutputItem::AsciiChar(' '),
+            ]
+        );
+        assert_eq!(screen, "port ");
+
+        // Punctuation auto-restore: p-o-r-t-. -> "port."
+        screen.clear();
+        for k in [Key::KEY_P, Key::KEY_O, Key::KEY_R, Key::KEY_T, Key::KEY_DOT] {
+            xtest_tap_key(&mut telex, &mut screen, k);
+        }
+        assert_eq!(screen, "port.");
+
+        // VNI auto-restore: p-o-3-t-Space -> "po3t "
+        let mut vni = ImeRouter::new(
+            InputMethod::Vni,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        )
+        .with_auto_restore_non_vn(true);
+        screen.clear();
+        for k in [Key::KEY_P, Key::KEY_O, Key::KEY_3, Key::KEY_T, Key::KEY_SPACE] {
+            xtest_tap_key(&mut vni, &mut screen, k);
+        }
+        assert_eq!(screen, "po3t ");
+    }
+
+    #[test]
+    fn remote_shadow_tap_two_stage_soft_invalid_backspace_restores_without_extra_bs() {
+        let mut router = ImeRouter::new(
+            InputMethod::Telex,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        )
+        .with_auto_restore_non_vn(true);
+        let mut screen = String::new();
+
+        for k in [
+            Key::KEY_T,
+            Key::KEY_H,
+            Key::KEY_A,
+            Key::KEY_A,
+            Key::KEY_N,
+            Key::KEY_F,
+            Key::KEY_M,
+        ] {
+            xtest_tap_key(&mut router, &mut screen, k);
+        }
+        assert_eq!(screen, "thanm");
+
+        // XTest Backspace already erased 'm' leaving "than"; Shadow-Tap must ONLY emit [BS, BS, 'ầ', 'n'].
+        let bs_out = xtest_tap_key(&mut router, &mut screen, Key::KEY_BACKSPACE);
+        assert_eq!(
+            bs_out,
+            vec![
+                OutputItem::Backspace,
+                OutputItem::Backspace,
+                OutputItem::VietnameseChar('ầ'),
+                OutputItem::AsciiChar('n'),
+            ]
+        );
+        assert_eq!(screen, "thần");
+    }
+
+    #[test]
+    fn remote_shadow_tap_gioii_backspace_unlocks_and_applies_tone() {
+        let mut router = ImeRouter::new(
+            InputMethod::Telex,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        )
+        .with_auto_restore_non_vn(true);
+        let mut screen = String::new();
+
+        for k in [Key::KEY_G, Key::KEY_I, Key::KEY_O, Key::KEY_I, Key::KEY_I] {
+            xtest_tap_key(&mut router, &mut screen, k);
+        }
+        assert_eq!(screen, "gioii");
+
+        let bs_out = xtest_tap_key(&mut router, &mut screen, Key::KEY_BACKSPACE);
+        assert!(bs_out.is_empty());
+        assert_eq!(screen, "gioi");
+
+        xtest_tap_key(&mut router, &mut screen, Key::KEY_R);
+        assert_eq!(screen, "giỏi");
+    }
+
+    #[test]
+    fn remote_shadow_tap_history_backspace_vni_undo_and_browser_fix() {
+        // 1. Backspace across space restores word history without re-typing the word.
+        let mut telex = ImeRouter::new(
+            InputMethod::Telex,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        );
+        let mut screen = String::new();
+        for k in [
+            Key::KEY_T,
+            Key::KEY_O,
+            Key::KEY_A,
+            Key::KEY_N,
+            Key::KEY_S,
+            Key::KEY_SPACE,
+        ] {
+            xtest_tap_key(&mut telex, &mut screen, k);
+        }
+        assert_eq!(screen, "toán ");
+        let bs_space = xtest_tap_key(&mut telex, &mut screen, Key::KEY_BACKSPACE);
+        assert!(bs_space.is_empty());
+        assert_eq!(screen, "toán");
+        // Now 'z' removes tone on the restored word.
+        xtest_tap_key(&mut telex, &mut screen, Key::KEY_Z);
+        assert_eq!(screen, "toan");
+
+        // 2. VNI double-digit undo (`a-1-1` -> "a1") and non-matching digit (`b-1` -> "b1").
+        let mut vni = ImeRouter::new(
+            InputMethod::Vni,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        );
+        screen.clear();
+        for k in [Key::KEY_A, Key::KEY_1, Key::KEY_1, Key::KEY_SPACE, Key::KEY_B, Key::KEY_1] {
+            xtest_tap_key(&mut vni, &mut screen, k);
+        }
+        assert_eq!(screen, "a1 b1");
+
+        // 3. Browser autocomplete fix prepends [EmptyChar, BS] on transform, not on raw letters or BS.
+        let mut browser_router = ImeRouter::new(
+            InputMethod::Telex,
+            ToneStyle::New,
+            true,
+            ToggleHotkey::None,
+        )
+        .with_browser_autocomplete_fix(true);
+        screen.clear();
+        assert!(xtest_tap_key(&mut browser_router, &mut screen, Key::KEY_T).is_empty());
+        assert!(xtest_tap_key(&mut browser_router, &mut screen, Key::KEY_E).is_empty());
+        let s_out = xtest_tap_key(&mut browser_router, &mut screen, Key::KEY_S);
+        assert_eq!(
+            s_out,
+            vec![
+                OutputItem::EmptyChar,
+                OutputItem::Backspace,
+                OutputItem::Backspace,
+                OutputItem::Backspace,
+                OutputItem::VietnameseChar('é'),
+            ]
+        );
+        assert_eq!(screen, "té");
+
+        // 4. Modifier shortcuts clear buffer and emit nothing.
+        assert!(browser_router
+            .handle_remote_shadow_key(Key::KEY_LEFTCTRL, 1)
+            .is_empty());
+        assert!(browser_router
+            .handle_remote_shadow_key(Key::KEY_C, 1)
+            .is_empty());
+        assert!(browser_router
+            .handle_remote_shadow_key(Key::KEY_C, 0)
+            .is_empty());
+        assert!(browser_router
+            .handle_remote_shadow_key(Key::KEY_LEFTCTRL, 0)
+            .is_empty());
+        assert_eq!(browser_router.engine.current_word(), "");
     }
 }

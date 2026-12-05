@@ -67,6 +67,22 @@ fn default_browser_autocomplete_fix_apps() -> Vec<String> {
     .collect()
 }
 
+fn default_grab_virtual_combo_devices() -> bool {
+    true
+}
+
+fn default_auto_include_virtual_keyboards() -> bool {
+    true
+}
+
+fn default_x11_xtest_shadow_tap() -> bool {
+    false
+}
+
+fn default_xtest_lead_delay_ms() -> u64 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneralConfig {
     #[serde(default)]
@@ -104,22 +120,6 @@ pub struct DelayConfig {
     pub xwayland_ms: u64,
     #[serde(default)]
     pub apps: HashMap<String, u64>,
-}
-
-fn default_grab_virtual_combo_devices() -> bool {
-    true
-}
-
-fn default_auto_include_virtual_keyboards() -> bool {
-    true
-}
-
-fn default_x11_xtest_shadow_tap() -> bool {
-    false
-}
-
-fn default_xtest_lead_delay_ms() -> u64 {
-    2
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +288,10 @@ mod tests {
         assert!(cfg.is_browser_autocomplete_fix_app("firefox-esr"));
         assert!(cfg.is_browser_autocomplete_fix_app("zen-alpha"));
         assert!(!cfg.is_browser_autocomplete_fix_app("alacritty"));
+        assert!(cfg.remote_inbound.grab_virtual_combo_devices);
+        assert!(cfg.remote_inbound.auto_include_virtual_keyboards);
+        assert!(!cfg.remote_inbound.x11_xtest_shadow_tap);
+        assert_eq!(cfg.remote_inbound.xtest_lead_delay_ms, 2);
 
         let default_toml = include_str!("../config/default_config.toml");
         let parsed: AppConfig = toml::from_str(default_toml).expect("parse default_config.toml");
@@ -298,6 +302,10 @@ mod tests {
         assert!(parsed.general.passthrough_apps.is_empty());
         assert!(!parsed.is_passthrough_app("steam_app_1568590"));
         assert!(parsed.is_browser_autocomplete_fix_app("brave-browser"));
+        assert!(parsed.remote_inbound.grab_virtual_combo_devices);
+        assert!(parsed.remote_inbound.auto_include_virtual_keyboards);
+        assert!(!parsed.remote_inbound.x11_xtest_shadow_tap);
+        assert_eq!(parsed.remote_inbound.xtest_lead_delay_ms, 2);
 
         let mut with_games = parsed;
         with_games.general.passthrough_apps =
@@ -325,6 +333,10 @@ xwayland_ms = 8
         assert_eq!(legacy.general.input_method, InputMethod::Telex);
         assert_eq!(legacy.general.tone_style, ToneStyle::Old);
         assert!(legacy.is_browser_autocomplete_fix_app("chromium"));
+        assert!(legacy.remote_inbound.grab_virtual_combo_devices);
+        assert!(legacy.remote_inbound.auto_include_virtual_keyboards);
+        assert!(!legacy.remote_inbound.x11_xtest_shadow_tap);
+        assert_eq!(legacy.remote_inbound.xtest_lead_delay_ms, 2);
 
         // VNI config + disabled browser fix
         let vni_toml = r#"

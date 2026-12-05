@@ -24,7 +24,10 @@ pub trait WindowMonitor: Send + Sync {
     fn spawn(self: Box<Self>, router_tx: mpsc::UnboundedSender<RouterEvent>);
 }
 
-pub fn spawn_active_window_monitor(router_tx: mpsc::UnboundedSender<RouterEvent>) {
+pub fn spawn_active_window_monitor(
+    router_tx: mpsc::UnboundedSender<RouterEvent>,
+    x11_xtest_shadow_tap: bool,
+) {
     let desktop = env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_ascii_uppercase();
@@ -50,9 +53,9 @@ pub fn spawn_active_window_monitor(router_tx: mpsc::UnboundedSender<RouterEvent>
     } else if env::var("SWAYSOCK").is_ok() || env::var("I3SOCK").is_ok() {
         Some(Box::new(sway::SwayMonitor))
     } else if env::var("DISPLAY").is_ok() && !is_gnome && !is_kde {
-        Some(Box::new(x11::X11Monitor))
+        Some(Box::new(x11::X11Monitor::new(x11_xtest_shadow_tap)))
     } else if env::var("DISPLAY").is_ok() && env::var("WAYLAND_DISPLAY").is_err() {
-        Some(Box::new(x11::X11Monitor))
+        Some(Box::new(x11::X11Monitor::new(x11_xtest_shadow_tap)))
     } else {
         None
     };

@@ -68,7 +68,7 @@ grab_virtual_combo_devices = true
 # Automatically grab BUS_VIRTUAL keyboards even when `device_include` is non-empty
 # (still respects `device_exclude` and ignores vi-uinput-ime's own virtual devices).
 auto_include_virtual_keyboards = true
-# Experimental X11 XTest Shadow-Tap bridge for X11-only remote desktop tools
+# X11 XTest Shadow-Tap bridge for pure X11 remote desktop servers (AnyDesk, RustDesk X11, x11vnc, Barrier)
 x11_xtest_shadow_tap = false
-# Lead delay (ms) before emitting Shadow-Tap replacement batch after XTest key
+# Lead delay (ms) before emitting Shadow-Tap corrections so XTest raw key lands first
 xtest_lead_delay_ms = 2
