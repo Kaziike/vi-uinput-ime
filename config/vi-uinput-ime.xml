@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+    <name>org.freedesktop.IBus.ViUinputIme</name>
+    <description>Vietnamese Telex &amp; VNI IME (vi-uinput-ime)</description>
+    <exec>/usr/local/bin/vi-uinput-ime --ibus-engine --ibus</exec>
+    <version>0.2.0</version>
+    <author>vi-uinput-ime</author>
+    <license>GPL-3.0-only</license>
+    <homepage>https://github.com/vi-uinput-ime/vi-uinput-ime</homepage>
+    <textdomain>vi-uinput-ime</textdomain>
+    <engines>
+        <engine>
+            <name>vi-uinput-ime</name>
+            <language>vi</language>
+            <license>GPL-3.0-only</license>
+            <author>vi-uinput-ime</author>
+            <layout>us</layout>
+            <longname>Vietnamese (vi-uinput-ime)</longname>
+            <description>Vietnamese Telex &amp; VNI input method engine</description>
+            <icon>ibus-keyboard</icon>
+            <symbol>VI</symbol>
+            <rank>50</rank>
+        </engine>
+    </engines>
+</component>

@@ -828,6 +828,21 @@ async fn main() -> Result<()> {
         }
     }
 
+    if args.iter().any(|a| a == "--ibus-engine") {
+        #[cfg(feature = "ibus")]
+        {
+            return im::ibus_engine::run_ibus_engine(&config).await;
+        }
+        #[cfg(not(feature = "ibus"))]
+        {
+            eprintln!(
+                "Error: --ibus-engine requires the optional `ibus` Cargo feature.\n\
+                 Rebuild with: cargo build --release --features ibus"
+            );
+            std::process::exit(1);
+        }
+    }
+
     let sink = UinputSink::create()?;
     let (emitter, _emitter_task) = spawn_fifo_emitter(sink, config.delays.default_ms);
 
