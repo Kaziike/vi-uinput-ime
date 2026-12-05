@@ -22,10 +22,14 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x11rb = { version = "0.13", optional = true, features = ["xinput"] }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
+xkbcommon-dl = { version = "0.4", optional = true }
 
 [features]
 default = ["x11"]
 x11 = ["dep:x11rb"]
+wayland-im = ["dep:wayland-client", "dep:wayland-protocols-misc", "dep:xkbcommon-dl"]
 
 [profile.release]
 opt-level = 3

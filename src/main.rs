@@ -1,5 +1,6 @@
 mod config;
 mod engine;
+mod im;
 mod input;
 mod ipc;
 mod xkb_gen;
@@ -810,6 +811,21 @@ async fn main() -> Result<()> {
             PathBuf::from(&config.general.ipc_socket_path)
         };
         return ipc::bridge::run_ipc_bridge(socket_path, &config).await;
+    }
+
+    if args.iter().any(|a| a == "--wayland-im") {
+        #[cfg(feature = "wayland-im")]
+        {
+            return im::wayland_im::run_wayland_im(&config);
+        }
+        #[cfg(not(feature = "wayland-im"))]
+        {
+            eprintln!(
+                "Error: `--wayland-im` requires building with the `wayland-im` feature.\n\
+                 Rebuild with: cargo build --release --features wayland-im"
+            );
+            std::process::exit(1);
+        }
     }
 
     let sink = UinputSink::create()?;
