@@ -112,6 +112,7 @@ async fn gdbus_call_kde(method: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+#[cfg_attr(not(feature = "x11"), allow(dead_code))]
 pub async fn query_current_kde_state() -> Option<(Vec<String>, usize)> {
     let raw_list = gdbus_call_kde("org.kde.KeyboardLayouts.getLayoutsList").await?;
     let layouts = parse_kde_layouts_list(&raw_list);
