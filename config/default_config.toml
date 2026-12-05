@@ -60,3 +60,15 @@ obsidian = 4
 steam = 8
 jetbrains = 7
 libreoffice = 6
+
+[remote_inbound]
+# Grab BUS_VIRTUAL combo keyboard+mouse devices (e.g. Sunshine, RustDesk, Deskflow)
+# and forward pointer events cleanly through a dedicated virtual pointer proxy.
+grab_virtual_combo_devices = true
+# Automatically grab BUS_VIRTUAL keyboards even when `device_include` is non-empty
+# (still respects `device_exclude` and ignores vi-uinput-ime's own virtual devices).
+auto_include_virtual_keyboards = true
+# Experimental X11 XTest Shadow-Tap bridge for X11-only remote desktop tools
+x11_xtest_shadow_tap = false
+# Lead delay (ms) before emitting Shadow-Tap replacement batch after XTest key
+xtest_lead_delay_ms = 2

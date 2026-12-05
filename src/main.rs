@@ -12,11 +12,15 @@ use input::emitter::{spawn_fifo_emitter, OutputItem, UinputSink};
 use input::grabber::{
     emergency_ungrab_all, install_failsafe_panic_hook, spawn_device_reader, RouterEvent,
 };
-use input::scanner::{spawn_hotplug_scanner, DeviceFilter};
+use input::scanner::{
+    inspect_all_devices, spawn_hotplug_scanner, DeviceDiagnostic, DeviceFilter, DeviceKind,
+    SeenDevices,
+};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -503,6 +507,49 @@ fn write_state_file(path: &str, enabled: bool) {
     }
 }
 
+fn print_device_diagnostics(devices: &[DeviceDiagnostic]) {
+    if devices.is_empty() {
+        println!("No /dev/input/event* devices found.");
+        return;
+    }
+
+    for dev in devices {
+        let name = dev.name.as_deref().unwrap_or("<unreadable>");
+        let bus = dev
+            .bus_type
+            .map(|b| format!("{:?} ({}, {:#06x})", b, b, b.0))
+            .unwrap_or_else(|| "unknown".to_string());
+        let caps = dev
+            .capabilities
+            .map(|c| {
+                format!(
+                    "alpha={} mouse_btn={} rel_xy={} abs_ptr={}",
+                    if c.has_alpha_keys { "yes" } else { "no" },
+                    if c.has_mouse_buttons { "yes" } else { "no" },
+                    if c.has_rel_xy { "yes" } else { "no" },
+                    if c.has_abs_pointer { "yes" } else { "no" },
+                )
+            })
+            .unwrap_or_else(|| "unavailable".to_string());
+        let classification = match dev.classification {
+            Some(DeviceKind::Keyboard) => "Keyboard",
+            Some(DeviceKind::Mouse) => "Mouse",
+            Some(DeviceKind::ComboKeyboardMouse) => "ComboKeyboardMouse",
+            None => "Skipped",
+        };
+
+        println!("{}", dev.path.display());
+        println!("  name:           {}", name);
+        println!("  bus:            {}", bus);
+        println!("  capabilities:   {}", caps);
+        println!("  classification: {}", classification);
+        println!("  reason:         {}", dev.reason);
+        if !dev.by_id_paths.is_empty() {
+            println!("  by-id:          {}", dev.by_id_paths.join(", "));
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     install_failsafe_panic_hook();
@@ -602,6 +649,16 @@ async fn main() -> Result<()> {
         AppConfig::default()
     };
 
+    if args.iter().any(|a| a == "--list-devices") {
+        let device_filter = DeviceFilter::new(
+            config.general.device_include.clone(),
+            config.general.device_exclude.clone(),
+        );
+        let devices = inspect_all_devices(&device_filter, &config.remote_inbound);
+        print_device_diagnostics(&devices);
+        return Ok(());
+    }
+
     if args.iter().any(|a| a == "--ipc-bridge") {
         let socket_path = if let Some(pos) = args.iter().position(|a| a == "--ipc-socket") {
             PathBuf::from(args.get(pos + 1).expect("missing path after --ipc-socket"))
@@ -616,16 +673,23 @@ async fn main() -> Result<()> {
 
     let (router_tx, mut router_rx) = mpsc::unbounded_channel::<RouterEvent>();
     let (dev_tx, mut dev_rx) = mpsc::unbounded_channel();
+    let seen_devices: SeenDevices = Arc::new(Mutex::new(HashSet::new()));
     let device_filter = DeviceFilter::new(
         config.general.device_include.clone(),
         config.general.device_exclude.clone(),
     );
-    spawn_hotplug_scanner(dev_tx, device_filter)?;
+    spawn_hotplug_scanner(
+        dev_tx,
+        device_filter,
+        config.remote_inbound.clone(),
+        Arc::clone(&seen_devices),
+    )?;
 
     let device_router_tx = router_tx.clone();
+    let reader_seen = Arc::clone(&seen_devices);
     tokio::spawn(async move {
         while let Some(dev) = dev_rx.recv().await {
-            spawn_device_reader(dev, device_router_tx.clone());
+            spawn_device_reader(dev, device_router_tx.clone(), Arc::clone(&reader_seen));
         }
     });
 

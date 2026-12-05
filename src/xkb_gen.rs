@@ -4,8 +4,10 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 pub const VIRTUAL_KBD_NAME: &str = "vi-uinput-virtual-kbd";
+pub const VIRTUAL_PTR_NAME: &str = "vi-uinput-virtual-ptr";
 pub const VIRTUAL_KBD_VENDOR_ID: u16 = 0x1209;
 pub const VIRTUAL_KBD_PRODUCT_ID: u16 = 0x0001;
+pub const VIRTUAL_PTR_PRODUCT_ID: u16 = 0x0002;
 
 // Uncontested evdev keycodes not touched by `pc`, `us`, or `+inet(evdev)`.
 pub const LEVEL5_MODIFIER_KEY: Key = Key::KEY_MACRO; // <I120> (evdev 112) -> Mod3 / LevelFive

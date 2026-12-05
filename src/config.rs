@@ -106,11 +106,52 @@ pub struct DelayConfig {
     pub apps: HashMap<String, u64>,
 }
 
+fn default_grab_virtual_combo_devices() -> bool {
+    true
+}
+
+fn default_auto_include_virtual_keyboards() -> bool {
+    true
+}
+
+fn default_x11_xtest_shadow_tap() -> bool {
+    false
+}
+
+fn default_xtest_lead_delay_ms() -> u64 {
+    2
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteInboundConfig {
+    #[serde(default = "default_grab_virtual_combo_devices")]
+    pub grab_virtual_combo_devices: bool,
+    #[serde(default = "default_auto_include_virtual_keyboards")]
+    pub auto_include_virtual_keyboards: bool,
+    #[serde(default = "default_x11_xtest_shadow_tap")]
+    pub x11_xtest_shadow_tap: bool,
+    #[serde(default = "default_xtest_lead_delay_ms")]
+    pub xtest_lead_delay_ms: u64,
+}
+
+impl Default for RemoteInboundConfig {
+    fn default() -> Self {
+        Self {
+            grab_virtual_combo_devices: default_grab_virtual_combo_devices(),
+            auto_include_virtual_keyboards: default_auto_include_virtual_keyboards(),
+            x11_xtest_shadow_tap: default_x11_xtest_shadow_tap(),
+            xtest_lead_delay_ms: default_xtest_lead_delay_ms(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub general: GeneralConfig,
     pub hotkey: HotkeyConfig,
     pub delays: DelayConfig,
+    #[serde(default)]
+    pub remote_inbound: RemoteInboundConfig,
 }
 
 impl Default for AppConfig {
@@ -165,6 +206,7 @@ impl Default for AppConfig {
                 xwayland_ms: 8,
                 apps,
             },
+            remote_inbound: RemoteInboundConfig::default(),
         }
     }
 }
@@ -302,5 +344,42 @@ xwayland_ms = 8
         let vni: AppConfig = toml::from_str(vni_toml).expect("parse vni config");
         assert_eq!(vni.general.input_method, InputMethod::Vni);
         assert!(!vni.is_browser_autocomplete_fix_app("chromium"));
+
+        // Remote inbound defaults on AppConfig::default(), default_config.toml, and legacy config
+        assert_eq!(cfg.remote_inbound, RemoteInboundConfig::default());
+        assert!(cfg.remote_inbound.grab_virtual_combo_devices);
+        assert!(cfg.remote_inbound.auto_include_virtual_keyboards);
+        assert!(!cfg.remote_inbound.x11_xtest_shadow_tap);
+        assert_eq!(cfg.remote_inbound.xtest_lead_delay_ms, 2);
+        assert_eq!(legacy.remote_inbound, RemoteInboundConfig::default());
+        assert_eq!(vni.remote_inbound, RemoteInboundConfig::default());
+
+        let parsed_default: AppConfig =
+            toml::from_str(default_toml).expect("re-parse default_config.toml");
+        assert_eq!(parsed_default.remote_inbound, RemoteInboundConfig::default());
+
+        // Partial [remote_inbound] fills unspecified fields with defaults
+        let partial_remote_toml = r#"
+[general]
+tone_style = "new"
+enabled_on_start = true
+
+[hotkey]
+toggle = "none"
+
+[delays]
+default_ms = 2
+xwayland_ms = 8
+
+[remote_inbound]
+x11_xtest_shadow_tap = true
+xtest_lead_delay_ms = 5
+"#;
+        let partial: AppConfig =
+            toml::from_str(partial_remote_toml).expect("parse partial remote_inbound");
+        assert!(partial.remote_inbound.grab_virtual_combo_devices);
+        assert!(partial.remote_inbound.auto_include_virtual_keyboards);
+        assert!(partial.remote_inbound.x11_xtest_shadow_tap);
+        assert_eq!(partial.remote_inbound.xtest_lead_delay_ms, 5);
     }
 }
