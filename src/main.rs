@@ -791,7 +791,19 @@ async fn main() -> Result<()> {
         let path = PathBuf::from(args.get(pos + 1).expect("missing path after --config"));
         AppConfig::load_from_file(&path)?
     } else {
-        AppConfig::default()
+        let default_path = PathBuf::from("/etc/vi-uinput-ime/config.toml");
+        if default_path.is_file() {
+            AppConfig::load_from_file(&default_path).unwrap_or_else(|e| {
+                warn!(
+                    "Failed to load {}: {}; falling back to default config",
+                    default_path.display(),
+                    e
+                );
+                AppConfig::default()
+            })
+        } else {
+            AppConfig::default()
+        }
     };
 
     if args.iter().any(|a| a == "--list-devices") {
